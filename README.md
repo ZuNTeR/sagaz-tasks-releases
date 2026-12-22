@@ -26,6 +26,8 @@ Você precisa apenas de uma conta gratuita em [dash.cloudflare.com](https://dash
 ```javascript
 let schemaReady = false;
 const BLOB_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 dias
+const MAX_BLOBS_PER_ROOM = 20;
+const CLEANUP_SAMPLE_RATE = 0.05; // ~1 em cada 20 POSTs
 const PULL_CHUNK_SIZE = 25;
 
 function getDb(env) {
@@ -162,7 +164,6 @@ export default {
         }
         const serverTs = Date.now();
         const sentAtMs = Number(body.sentAtMs) || serverTs;
-        const cutoffTs = serverTs - BLOB_TTL_MS;
 
         await db.prepare(
           `INSERT INTO room_blobs (room_id, device_id, sent_at_ms, server_ts, ciphertext)
@@ -173,10 +174,24 @@ export default {
              ciphertext = excluded.ciphertext`
         ).bind(roomId, String(body.deviceId), sentAtMs, serverTs, String(body.ciphertext)).run();
 
-        await db.prepare(
-          `DELETE FROM room_blobs
-           WHERE room_id = ? AND server_ts > 0 AND server_ts < ?`
-        ).bind(roomId, cutoffTs).run();
+        // Limpeza probabilística (~1 em 20 POSTs) fora do caminho quente
+        if (Math.random() < CLEANUP_SAMPLE_RATE) {
+          const cutoffTs = serverTs - BLOB_TTL_MS;
+          await db.prepare(
+            `DELETE FROM room_blobs
+             WHERE room_id = ? AND server_ts > 0 AND server_ts < ?`
+          ).bind(roomId, cutoffTs).run();
+
+          await db.prepare(
+            `DELETE FROM room_blobs
+             WHERE room_id = ? AND device_id NOT IN (
+               SELECT device_id FROM room_blobs
+               WHERE room_id = ?
+               ORDER BY server_ts DESC, device_id DESC
+               LIMIT ?
+             )`
+          ).bind(roomId, roomId, MAX_BLOBS_PER_ROOM).run();
+        }
 
         return json({ ok: true, serverTs });
       }
